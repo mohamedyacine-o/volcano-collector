@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
+# --- Database Configuration ---
 DB_HOST="10.250.3.15"
 DB_PORT="5432"
 DB_NAME="volcano"
 DB_USER="logstash_ro"
-export PGPASSWORD="YOUR_POSTGRES_PASSWORD_HERE"
+export PGPASSWORD="YOUR_POSTGRES_PASSWORD_HERE"  
 
 OUT_DIR="/var/log/volcano_artifacts/incoming"
 STATE_FILE="/var/lib/volcano_exporter/processed_analyses.txt"
 INITIAL_MARKER="/var/lib/volcano_exporter/.initial_sync_done"
 
+# --- Scheduling & Throttling Settings ---
 POLL_INTERVAL=60       # Interval between polling cycles (seconds)
 LOOKBACK_DAYS=3        # Rolling window for ongoing execution
 ANALYSIS_SLEEP=2       # Cool-down between analyses to pace disk write IOPS
@@ -32,14 +34,12 @@ while [ "$RUNNING" -eq 1 ]; do
     DATE_CLAUSE="AND a.date_analyzed >= (NOW() - INTERVAL '${LOOKBACK_DAYS} days')"
   fi
 
-  # 2. Load processed IDs into an O(1) in-memory hash map once per poll cycle
   declare -A PROCESSED_MAP=()
   while IFS= read -r line; do
     [ -n "$line" ] && PROCESSED_MAP["$line"]=1
   done < "$STATE_FILE"
 
-  # 3. Query completed analyses AND serialize metadata JSON in a single DB round-trip
-  ANALYSES_LIST=$(psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -X -At -F $'\t' -c "
+  ANALYSES_LIST=$(psql -w -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -X -At -F $'\t' -c "
     SELECT 
       a.id,
       row_to_json(a)::text
@@ -48,41 +48,44 @@ while [ "$RUNNING" -eq 1 ]; do
       AND a.pending_delete = false 
       ${DATE_CLAUSE}
     ORDER BY a.date_analyzed ASC;
-  " 2>/dev/null)
+  ")
 
   if [ -n "$ANALYSES_LIST" ]; then
     while IFS=$'\t' read -r AID INV_META_JSON; do
       [ "$RUNNING" -eq 0 ] && break
       [ -z "$AID" ] && continue
 
+      # Fast O(1) memory check
       if [[ -v "PROCESSED_MAP[$AID]" ]]; then
         continue
       fi
 
       echo "[+] Processing Analysis ID: $AID"
       TMP_FILE="${OUT_DIR}/${AID}.ndjson.tmp"
+      ERR_FILE="${OUT_DIR}/${AID}.err.tmp"
       FINAL_FILE="${OUT_DIR}/${AID}.ndjson"
 
-      psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -X -At \
+      psql -w -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -X -At \
+        -v ON_ERROR_STOP=1 \
         -v aid="$AID" \
-        -v inv_meta="$INV_META_JSON" -c "
-        WITH meta AS (
-          SELECT :'inv_meta'::json AS inv_obj
-        )
-        SELECT json_build_object(
-          'analysis_id', :'aid',
-          'source_table', f.table_name,
-          'artifact', f.artifact_data::json,
-          'investigation', meta.inv_obj
-        )::text
-        FROM artifacts.get_all_analyses_artifacts(:'aid'::uuid) f
-        CROSS JOIN meta;
-      " > "$TMP_FILE" 2>/dev/null
+        -v inv_meta="$INV_META_JSON" <<'SQL' > "$TMP_FILE" 2> "$ERR_FILE"
+WITH meta AS (
+  SELECT :'inv_meta'::json AS inv_obj
+)
+SELECT json_build_object(
+  'analysis_id', :'aid',
+  'source_table', f.table_name,
+  'artifact', f.artifact_data::json,
+  'investigation', meta.inv_obj
+)::text
+FROM artifacts.get_all_analyses_artifacts(:'aid'::uuid) f
+CROSS JOIN meta;
+SQL
 
       EXIT_CODE=$?
 
       if [ $EXIT_CODE -eq 0 ] && [ -s "$TMP_FILE" ]; then
-
+        rm -f "$ERR_FILE"
         chmod 640 "$TMP_FILE"
         chown logstash:logstash-svc "$TMP_FILE"
         mv "$TMP_FILE" "$FINAL_FILE"
@@ -92,22 +95,19 @@ while [ "$RUNNING" -eq 1 ]; do
         echo "[✓] Successfully exported $AID to $FINAL_FILE"
         sleep "$ANALYSIS_SLEEP"
       elif [ $EXIT_CODE -eq 0 ] && [ ! -s "$TMP_FILE" ]; then
-        # Zero artifacts associated with this analysis
-        rm -f "$TMP_FILE"
+        rm -f "$TMP_FILE" "$ERR_FILE"
         echo "$AID" >> "$STATE_FILE"
         PROCESSED_MAP["$AID"]=1
         echo "[~] Analysis $AID completed with 0 artifacts. Marked done."
       else
-        echo "[-] Error querying DB for analysis $AID. Will retry on next loop." >&2
-        rm -f "$TMP_FILE"
+        echo "[-] Error querying DB for analysis $AID: $(cat "$ERR_FILE" 2>/dev/null)" >&2
+        rm -f "$TMP_FILE" "$ERR_FILE"
       fi
     done <<< "$ANALYSES_LIST"
   fi
 
-  # Free associative array before sleeping
   unset PROCESSED_MAP
 
-  # Mark initial sync complete after first pass
   if [ ! -f "$INITIAL_MARKER" ]; then
     touch "$INITIAL_MARKER"
     echo "[✓] Full initial backfill pass complete. Switching to ${LOOKBACK_DAYS}-day rolling window."
