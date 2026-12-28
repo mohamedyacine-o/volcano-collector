@@ -4,3 +4,14 @@ psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -c "
   WHERE datname = '$DB_NAME' AND state <> 'idle'
   ORDER BY age DESC;
 "
+SELECT current_user, session_user, pg_catalog.pg_has_role(current_user, 'pg_read_all_data', 'member') AS read_all;
+  SELECT nspname, pg_catalog.has_schema_privilege(current_user, nspname, 'USAGE, CREATE') AS can_use_create
+  FROM pg_namespace
+  WHERE nspname IN ('artifacts', 'string_lookups');
+  SELECT p.oid::regprocedure AS func_sig,
+         pg_get_userbyid(p.proowner) AS func_owner,
+         p.prosecdef AS is_security_definer,
+         pg_catalog.pg_has_role(current_user, p.proowner, 'USAGE') AS member_of_owner
+  FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  WHERE n.nspname = 'artifacts' AND p.proname = 'get_all_analyses_artifacts';
