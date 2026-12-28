@@ -16,17 +16,17 @@ CACHE_DIR="${CACHE_DIR:-/var/lib/volcano_exporter/lookup_cache}"
 ENRICHER_PY="${ENRICHER_PY:-/usr/local/bin/volcano_enrich_ndjson.py}"
 
 # --- Scheduling & Throttling Settings ---
-POLL_INTERVAL="${POLL_INTERVAL:-60}"          # Interval between polling cycles (seconds)
-LOOKBACK_DAYS="${LOOKBACK_DAYS:-3}"           # Rolling window for ongoing execution
-ANALYSIS_SLEEP="${ANALYSIS_SLEEP:-2}"         # Cool-down between analyses to pace disk write IOPS
+POLL_INTERVAL="${POLL_INTERVAL:-60}"
+LOOKBACK_DAYS="${LOOKBACK_DAYS:-3}"
+ANALYSIS_SLEEP="${ANALYSIS_SLEEP:-2}"
 LOOKUP_REFRESH_SEC="${LOOKUP_REFRESH_SEC:-3600}"
-LOOKUP_BATCH_SIZE="${LOOKUP_BATCH_SIZE:-2000}"
+LOOKUP_BATCH_SIZE="${LOOKUP_BATCH_SIZE:-10000}"
+LOOKUP_CACHE_MAX="${LOOKUP_CACHE_MAX:-250000}"
 
 mkdir -p "$OUT_DIR" "$(dirname "$STATE_FILE")" "$CACHE_DIR"
 chmod 0770 "$OUT_DIR"
 touch "$STATE_FILE"
 
-# Clean up any leftover temp/error files from an interrupted run
 rm -f "${OUT_DIR}"/*.tmp
 
 RUNNING=1
@@ -46,7 +46,6 @@ refresh_lookup_catalogs() {
     fi
   fi
 
-  # 1. Discover existing tables and their best text/value column in string_lookups
   psql -w -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -X -At -F $'\t' -c "
     SELECT DISTINCT ON (c.table_name)
       c.table_name,
@@ -66,7 +65,6 @@ refresh_lookup_catalogs() {
       c.ordinal_position;
   " > "${value_cols_file}.tmp" 2>/dev/null && mv "${value_cols_file}.tmp" "$value_cols_file" || rm -f "${value_cols_file}.tmp"
 
-  # 2. Build dynamic catalog: (artifact_table, string_id_column) -> lookup_table
   psql -w -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -X -At -F $'\t' -c "
     WITH lookup_tables AS (
       SELECT DISTINCT table_name
@@ -143,64 +141,70 @@ enrich_ndjson_with_lookups() {
     done < "$value_cols_file"
   fi
 
+  local raw_pairs="${CACHE_DIR}/raw_pairs_$$.tsv"
   local pairs_file="${CACHE_DIR}/needed_pairs_$$.tsv"
   local resolved_file="${CACHE_DIR}/resolved_values_$$.ndjson"
+  : > "$raw_pairs"
   : > "$pairs_file"
   : > "$resolved_file"
 
   if [ ! -x "$ENRICHER_PY" ]; then
     echo "Enricher script not found or not executable: $ENRICHER_PY" >> "$err_file"
-    rm -f "$pairs_file" "$resolved_file"
+    rm -f "$raw_pairs" "$pairs_file" "$resolved_file"
     return 1
   fi
 
   if ! python3 "$ENRICHER_PY" extract-pairs \
       --raw "$raw_file" \
       --map "$mapping_file" \
-      --out "$pairs_file" 2>> "$err_file"; then
-    rm -f "$pairs_file" "$resolved_file"
+      --out "$raw_pairs" 2>> "$err_file"; then
+    rm -f "$raw_pairs" "$pairs_file" "$resolved_file"
     return 1
   fi
 
+  # External disk sort/dedup avoids holding giant Bash strings/arrays in RAM
+  LC_ALL=C sort -u -T "$CACHE_DIR" "$raw_pairs" > "$pairs_file" 2>> "$err_file" || cp "$raw_pairs" "$pairs_file"
+  rm -f "$raw_pairs"
+
   if [ -s "$pairs_file" ] && [ "${#LOOKUP_COLS[@]}" -gt 0 ]; then
-    declare -A IDS_BY_TABLE=()
-    while IFS=$'\t' read -r tbl sid; do
+    # Stream grouped chunks per table using awk (no O(n^2) Bash string append)
+    awk -F'\t' -v batch="$LOOKUP_BATCH_SIZE" '
+      {
+        tbl = $1; id = $2;
+        if (id !~ /^[0-9]+$/) next;
+        n = ++cnt[tbl];
+        buf[tbl, n] = id;
+        if (n == batch) {
+          printf "%s\t", tbl;
+          for (i = 1; i <= n; i++) printf "%s%s", (i > 1 ? "," : ""), buf[tbl, i];
+          printf "\n";
+          cnt[tbl] = 0;
+        }
+      }
+      END {
+        for (tbl in cnt) {
+          n = cnt[tbl];
+          if (n > 0) {
+            printf "%s\t", tbl;
+            for (i = 1; i <= n; i++) printf "%s%s", (i > 1 ? "," : ""), buf[tbl, i];
+            printf "\n";
+          }
+        }
+      }
+    ' "$pairs_file" | while IFS=$'\t' read -r tbl chunk_csv; do
       [ -z "$tbl" ] && continue
-      [ -z "${LOOKUP_COLS[$tbl]+x}" ] && continue
-      if [[ "$sid" =~ ^[0-9]+$ ]]; then
-        if [ -z "${IDS_BY_TABLE[$tbl]+x}" ]; then
-          IDS_BY_TABLE["$tbl"]="$sid"
-        else
-          IDS_BY_TABLE["$tbl"]="${IDS_BY_TABLE[$tbl]},$sid"
-        fi
-      fi
-    done < "$pairs_file"
+      col="${LOOKUP_COLS[$tbl]:-}"
+      [ -z "$col" ] && continue
 
-    for tbl in "${!IDS_BY_TABLE[@]}"; do
-      local col="${LOOKUP_COLS[$tbl]}"
-      local IFS=','
-      read -ra all_ids <<< "${IDS_BY_TABLE[$tbl]}"
-      unset IFS
-
-      local total="${#all_ids[@]}"
-      local idx=0
-      while [ "$idx" -lt "$total" ]; do
-        local chunk_ids=("${all_ids[@]:idx:LOOKUP_BATCH_SIZE}")
-        local chunk_csv
-        chunk_csv=$(IFS=','; echo "${chunk_ids[*]}")
-
-        psql -w -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -X -At -c "
-          SELECT json_build_object(
-            'table', '${tbl}',
-            'id', id::text,
-            'val', to_jsonb(${col})
-          )::text
-          FROM string_lookups.\"${tbl}\"
-          WHERE id::text = ANY(string_to_array('${chunk_csv}', ','));
-        " >> "$resolved_file" 2>> "$err_file" || true
-
-        idx=$((idx + LOOKUP_BATCH_SIZE))
-      done
+      psql -w -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -X -At -c "
+        SELECT json_build_object(
+          'table', '${tbl}',
+          'id', id::text,
+          'val', to_jsonb(${col})
+        )::text
+        FROM string_lookups.\"${tbl}\"
+        WHERE id = ANY(string_to_array('${chunk_csv}', ',')::bigint[]);
+      " >> "$resolved_file" 2>> "$err_file" || true
     done
   fi
 
@@ -208,7 +212,8 @@ enrich_ndjson_with_lookups() {
       --raw "$raw_file" \
       --map "$mapping_file" \
       --resolved "$resolved_file" \
-      --out "$enriched_file" 2>> "$err_file"; then
+      --out "$enriched_file" \
+      --cache-max "$LOOKUP_CACHE_MAX" 2>> "$err_file"; then
     rm -f "$pairs_file" "$resolved_file"
     return 1
   fi
@@ -217,7 +222,7 @@ enrich_ndjson_with_lookups() {
   return 0
 }
 
-echo "[*] Volcano File Exporter (with Python string_lookups enrichment) started..."
+echo "[*] Volcano File Exporter (optimized streaming enrichment) started..."
 
 while [ "$RUNNING" -eq 1 ]; do
   refresh_lookup_catalogs
