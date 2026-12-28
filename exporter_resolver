@@ -1,0 +1,331 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+# --- Database Configuration ---
+DB_HOST="${DB_HOST:-10.250.3.15}"
+DB_PORT="${DB_PORT:-5432}"
+DB_NAME="${DB_NAME:-volcano}"
+DB_USER="${DB_USER:-logstash_ro}"
+export PGPASSWORD="${PGPASSWORD:-YOUR_POSTGRES_PASSWORD_HERE}"
+
+# --- Storage & Path Settings ---
+OUT_DIR="${OUT_DIR:-/var/log/volcano_artifacts/incoming}"
+STATE_FILE="${STATE_FILE:-/var/lib/volcano_exporter/processed_analyses.txt}"
+INITIAL_MARKER="${INITIAL_MARKER:-/var/lib/volcano_exporter/.initial_sync_done}"
+CACHE_DIR="${CACHE_DIR:-/var/lib/volcano_exporter/lookup_cache}"
+ENRICHER_PY="${ENRICHER_PY:-/usr/local/bin/volcano_enrich_ndjson.py}"
+
+# --- Scheduling & Throttling Settings ---
+POLL_INTERVAL="${POLL_INTERVAL:-60}"          # Interval between polling cycles (seconds)
+LOOKBACK_DAYS="${LOOKBACK_DAYS:-3}"           # Rolling window for ongoing execution
+ANALYSIS_SLEEP="${ANALYSIS_SLEEP:-2}"         # Cool-down between analyses to pace disk write IOPS
+LOOKUP_REFRESH_SEC="${LOOKUP_REFRESH_SEC:-3600}"
+LOOKUP_BATCH_SIZE="${LOOKUP_BATCH_SIZE:-2000}"
+
+mkdir -p "$OUT_DIR" "$(dirname "$STATE_FILE")" "$CACHE_DIR"
+chmod 0770 "$OUT_DIR"
+touch "$STATE_FILE"
+
+# Clean up any leftover temp/error files from an interrupted run
+rm -f "${OUT_DIR}"/*.tmp
+
+RUNNING=1
+trap 'RUNNING=0; echo "[*] Termination received. Exiting daemon loop...";' SIGINT SIGTERM
+
+refresh_lookup_catalogs() {
+  local value_cols_file="${CACHE_DIR}/string_lookups_cols.tsv"
+  local mapping_file="${CACHE_DIR}/artifact_string_id_map.tsv"
+  local now_ts file_ts age
+
+  now_ts=$(date +%s)
+  if [ -f "$value_cols_file" ] && [ -f "$mapping_file" ]; then
+    file_ts=$(stat -c %Y "$value_cols_file" 2>/dev/null || echo 0)
+    age=$((now_ts - file_ts))
+    if [ "$age" -lt "$LOOKUP_REFRESH_SEC" ] && [ -s "$value_cols_file" ]; then
+      return 0
+    fi
+  fi
+
+  # 1. Discover existing tables and their best text/value column in string_lookups
+  psql -w -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -X -At -F $'\t' -c "
+    SELECT DISTINCT ON (c.table_name)
+      c.table_name,
+      c.column_name
+    FROM information_schema.columns c
+    WHERE c.table_schema = 'string_lookups'
+      AND c.column_name <> 'id'
+      AND c.data_type IN ('text', 'character varying', 'varchar', 'json', 'jsonb')
+    ORDER BY
+      c.table_name,
+      CASE c.column_name
+        WHEN 'data' THEN 1
+        WHEN 'value' THEN 2
+        WHEN 'text' THEN 3
+        ELSE 9
+      END,
+      c.ordinal_position;
+  " > "${value_cols_file}.tmp" 2>/dev/null && mv "${value_cols_file}.tmp" "$value_cols_file" || rm -f "${value_cols_file}.tmp"
+
+  # 2. Build dynamic catalog: (artifact_table, string_id_column) -> lookup_table
+  psql -w -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -X -At -F $'\t' -c "
+    WITH lookup_tables AS (
+      SELECT DISTINCT table_name
+      FROM information_schema.columns
+      WHERE table_schema = 'string_lookups'
+        AND column_name = 'id'
+    ),
+    artifact_cols AS (
+      SELECT
+        c.table_name AS artifact_table,
+        c.column_name AS col_name,
+        regexp_replace(c.column_name, '_string_id$', '') AS prefix
+      FROM information_schema.columns c
+      WHERE c.table_schema = 'artifacts'
+        AND c.column_name LIKE '%\_string\_id' ESCAPE '\'
+    ),
+    fk_matches AS (
+      SELECT DISTINCT
+        src_cls.relname AS artifact_table,
+        att.attname AS col_name,
+        dst_cls.relname AS lookup_table,
+        1 AS prio
+      FROM pg_constraint con
+      JOIN pg_class src_cls ON src_cls.oid = con.conrelid
+      JOIN pg_namespace src_ns ON src_ns.oid = src_cls.relnamespace
+      JOIN pg_class dst_cls ON dst_cls.oid = con.confrelid
+      JOIN pg_namespace dst_ns ON dst_ns.oid = dst_cls.relnamespace
+      JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) ON true
+      JOIN pg_attribute att ON att.attrelid = src_cls.oid AND att.attnum = k.attnum
+      WHERE con.contype = 'f'
+        AND src_ns.nspname = 'artifacts'
+        AND dst_ns.nspname = 'string_lookups'
+        AND att.attname LIKE '%\_string\_id' ESCAPE '\'
+    ),
+    name_matches AS (
+      SELECT
+        ac.artifact_table,
+        ac.col_name,
+        lt.table_name AS lookup_table,
+        CASE
+          WHEN lt.table_name = ac.artifact_table || '_' || ac.prefix THEN 2
+          WHEN lt.table_name = ac.prefix THEN 3
+          ELSE 9
+        END AS prio
+      FROM artifact_cols ac
+      JOIN lookup_tables lt
+        ON lt.table_name IN (ac.artifact_table || '_' || ac.prefix, ac.prefix)
+    ),
+    combined AS (
+      SELECT * FROM fk_matches
+      UNION ALL
+      SELECT * FROM name_matches
+    )
+    SELECT DISTINCT ON (artifact_table, col_name)
+      artifact_table,
+      col_name,
+      lookup_table
+    FROM combined
+    ORDER BY artifact_table, col_name, prio, lookup_table;
+  " > "${mapping_file}.tmp" 2>/dev/null && mv "${mapping_file}.tmp" "$mapping_file" || rm -f "${mapping_file}.tmp"
+}
+
+enrich_ndjson_with_lookups() {
+  local raw_file="$1"
+  local enriched_file="$2"
+  local err_file="$3"
+  local value_cols_file="${CACHE_DIR}/string_lookups_cols.tsv"
+  local mapping_file="${CACHE_DIR}/artifact_string_id_map.tsv"
+
+  declare -A LOOKUP_COLS=()
+  if [ -f "$value_cols_file" ]; then
+    while IFS=$'\t' read -r tbl col; do
+      [ -n "$tbl" ] && [ -n "$col" ] && LOOKUP_COLS["$tbl"]="$col"
+    done < "$value_cols_file"
+  fi
+
+  local pairs_file="${CACHE_DIR}/needed_pairs_$$.tsv"
+  local resolved_file="${CACHE_DIR}/resolved_values_$$.ndjson"
+  : > "$pairs_file"
+  : > "$resolved_file"
+
+  if [ ! -x "$ENRICHER_PY" ]; then
+    echo "Enricher script not found or not executable: $ENRICHER_PY" >> "$err_file"
+    rm -f "$pairs_file" "$resolved_file"
+    return 1
+  fi
+
+  if ! python3 "$ENRICHER_PY" extract-pairs \
+      --raw "$raw_file" \
+      --map "$mapping_file" \
+      --out "$pairs_file" 2>> "$err_file"; then
+    rm -f "$pairs_file" "$resolved_file"
+    return 1
+  fi
+
+  if [ -s "$pairs_file" ] && [ "${#LOOKUP_COLS[@]}" -gt 0 ]; then
+    declare -A IDS_BY_TABLE=()
+    while IFS=$'\t' read -r tbl sid; do
+      [ -z "$tbl" ] && continue
+      [ -z "${LOOKUP_COLS[$tbl]+x}" ] && continue
+      if [[ "$sid" =~ ^[0-9]+$ ]]; then
+        if [ -z "${IDS_BY_TABLE[$tbl]+x}" ]; then
+          IDS_BY_TABLE["$tbl"]="$sid"
+        else
+          IDS_BY_TABLE["$tbl"]="${IDS_BY_TABLE[$tbl]},$sid"
+        fi
+      fi
+    done < "$pairs_file"
+
+    for tbl in "${!IDS_BY_TABLE[@]}"; do
+      local col="${LOOKUP_COLS[$tbl]}"
+      local IFS=','
+      read -ra all_ids <<< "${IDS_BY_TABLE[$tbl]}"
+      unset IFS
+
+      local total="${#all_ids[@]}"
+      local idx=0
+      while [ "$idx" -lt "$total" ]; do
+        local chunk_ids=("${all_ids[@]:idx:LOOKUP_BATCH_SIZE}")
+        local chunk_csv
+        chunk_csv=$(IFS=','; echo "${chunk_ids[*]}")
+
+        psql -w -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -X -At -c "
+          SELECT json_build_object(
+            'table', '${tbl}',
+            'id', id::text,
+            'val', to_jsonb(${col})
+          )::text
+          FROM string_lookups.\"${tbl}\"
+          WHERE id::text = ANY(string_to_array('${chunk_csv}', ','));
+        " >> "$resolved_file" 2>> "$err_file" || true
+
+        idx=$((idx + LOOKUP_BATCH_SIZE))
+      done
+    done
+  fi
+
+  if ! python3 "$ENRICHER_PY" merge \
+      --raw "$raw_file" \
+      --map "$mapping_file" \
+      --resolved "$resolved_file" \
+      --out "$enriched_file" 2>> "$err_file"; then
+    rm -f "$pairs_file" "$resolved_file"
+    return 1
+  fi
+
+  rm -f "$pairs_file" "$resolved_file"
+  return 0
+}
+
+echo "[*] Volcano File Exporter (with Python string_lookups enrichment) started..."
+
+while [ "$RUNNING" -eq 1 ]; do
+  refresh_lookup_catalogs
+
+  if [ ! -f "$INITIAL_MARKER" ]; then
+    echo "[!] Initial run detected: Commencing full historical scan..."
+    DATE_CLAUSE=""
+  else
+    DATE_CLAUSE="AND a.date_analyzed >= (NOW() - INTERVAL '${LOOKBACK_DAYS} days')"
+  fi
+
+  declare -A PROCESSED_MAP=()
+  while IFS= read -r line; do
+    [ -n "$line" ] && PROCESSED_MAP["$line"]=1
+  done < "$STATE_FILE"
+
+  ANALYSES_LIST=$(psql -w -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -X -At -F $'\t' -c "
+    SELECT
+      a.id,
+      row_to_json(a)::text,
+      COALESCE(row_to_json(i), '{}'::json)::text
+    FROM investigations.analyses a
+    LEFT JOIN investigations.investigations i
+      ON i.id = a.investigation_id
+    WHERE a.status = 'complete'
+      AND a.pending_delete = false
+      AND COALESCE(i.pending_delete, false) = false
+      ${DATE_CLAUSE}
+    ORDER BY a.date_analyzed ASC;
+  ")
+
+  if [ -n "$ANALYSES_LIST" ]; then
+    while IFS=$'\t' read -r AID ANA_META_JSON INV_META_JSON; do
+      [ "$RUNNING" -eq 0 ] && break
+      [ -z "$AID" ] && continue
+
+      if [[ -v "PROCESSED_MAP[$AID]" ]]; then
+        continue
+      fi
+
+      echo "[+] Processing Analysis ID: $AID"
+      RAW_FILE="${OUT_DIR}/${AID}.raw.tmp"
+      TMP_FILE="${OUT_DIR}/${AID}.ndjson.tmp"
+      ERR_FILE="${OUT_DIR}/${AID}.err.tmp"
+      FINAL_FILE="${OUT_DIR}/${AID}.ndjson"
+
+      psql -w -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -X -At \
+        -v ON_ERROR_STOP=1 \
+        -v aid="$AID" \
+        -v ana_meta="$ANA_META_JSON" \
+        -v inv_meta="$INV_META_JSON" <<'SQL' > "$RAW_FILE" 2> "$ERR_FILE"
+WITH meta AS MATERIALIZED (
+  SELECT
+    :'ana_meta'::json AS ana_obj,
+    :'inv_meta'::json AS inv_obj
+)
+SELECT json_build_object(
+  'analysis_id', :'aid',
+  'source_table', f.table_name,
+  'artifact', f.artifact_data::json,
+  'investigation', meta.inv_obj,
+  'analysis', meta.ana_obj
+)::text
+FROM artifacts.get_all_analyses_artifacts(:'aid'::uuid) f
+CROSS JOIN meta;
+SQL
+
+      EXIT_CODE=$?
+
+      if [ $EXIT_CODE -eq 0 ] && [ -s "$RAW_FILE" ]; then
+        if enrich_ndjson_with_lookups "$RAW_FILE" "$TMP_FILE" "$ERR_FILE" && [ -s "$TMP_FILE" ]; then
+          rm -f "$RAW_FILE" "$ERR_FILE"
+          chmod 0640 "$TMP_FILE"
+          chown logstash:logstash-svc "$TMP_FILE"
+          mv "$TMP_FILE" "$FINAL_FILE"
+
+          echo "$AID" >> "$STATE_FILE"
+          PROCESSED_MAP["$AID"]=1
+          echo "[✓] Successfully exported & enriched $AID to $FINAL_FILE"
+          sleep "$ANALYSIS_SLEEP"
+        else
+          echo "[-] Enrichment failed for analysis $AID: $(cat "$ERR_FILE" 2>/dev/null)" >&2
+          rm -f "$RAW_FILE" "$TMP_FILE" "$ERR_FILE"
+        fi
+      elif [ $EXIT_CODE -eq 0 ] && [ ! -s "$RAW_FILE" ]; then
+        rm -f "$RAW_FILE" "$TMP_FILE" "$ERR_FILE"
+        echo "$AID" >> "$STATE_FILE"
+        PROCESSED_MAP["$AID"]=1
+        echo "[~] Analysis $AID completed with 0 artifacts. Marked done."
+      else
+        echo "[-] Error querying DB for analysis $AID: $(cat "$ERR_FILE" 2>/dev/null)" >&2
+        rm -f "$RAW_FILE" "$TMP_FILE" "$ERR_FILE"
+      fi
+    done <<< "$ANALYSES_LIST"
+  fi
+
+  unset PROCESSED_MAP
+
+  if [ ! -f "$INITIAL_MARKER" ]; then
+    touch "$INITIAL_MARKER"
+    echo "[✓] Full initial backfill pass complete. Switching to ${LOOKBACK_DAYS}-day rolling window."
+  fi
+
+  SLEPT=0
+  while [ "$SLEPT" -lt "$POLL_INTERVAL" ] && [ "$RUNNING" -eq 1 ]; do
+    sleep 1
+    ((SLEPT++))
+  done
+done
+
+echo "[*] Volcano File Exporter cleanly stopped."
