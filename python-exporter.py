@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import argparse
 from collections import OrderedDict
 import json
@@ -88,10 +90,18 @@ def extract_pairs(raw_path: str, map_path: str, out_path: str) -> int:
                     continue
 
                 mapped = field_map.get((src_table, k))
-                targets = [mapped] if mapped else [
-                    c for c in (f"{src_table}_{k[:-len('_string_id')]}", k[: -len("_string_id")])
-                    if re.fullmatch(r"[a-z0-9_]+", c)
-                ]
+                targets = (
+                    [mapped]
+                    if mapped
+                    else [
+                        c
+                        for c in (
+                            f"{src_table}_{k[:-len('_string_id')]}",
+                            k[: -len("_string_id")],
+                        )
+                        if re.fullmatch(r"[a-z0-9_]+", c)
+                    ]
+                )
                 for tbl in targets:
                     pair = (tbl, sid)
                     if pair not in seen_local:
@@ -104,7 +114,7 @@ def extract_pairs(raw_path: str, map_path: str, out_path: str) -> int:
 
 def index_resolved_file(res_path: str) -> dict[str, dict[str, int]]:
     """Build byte-offset ranges per lookup table so merge can stream with bounded RAM."""
-    offsets: dict[str, tuple[int, int]] = {}
+    offsets: dict[str, list[int]] = {}
     if not res_path:
         return {}
     try:
@@ -161,11 +171,16 @@ def load_table_slice_into_cache(
                 break
 
 
-def merge_ndjson(raw_path: str, map_path: str, res_path: str, out_path: str, cache_max: int) -> int:
+def merge_ndjson(
+    raw_path: str,
+    map_path: str,
+    res_path: str,
+    out_path: str,
+    cache_max: int,
+) -> int:
     field_map = load_field_map(map_path)
     cache = BoundedLookupCache(max_items=cache_max)
 
-    # For smaller/sorted resolved files, load all rows into LRU; if very large, stream per-table slices.
     direct_map: dict[tuple[str, str], object] = {}
     use_direct = True
     try:
