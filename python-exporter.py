@@ -1,8 +1,30 @@
 #!/usr/bin/env python3
 import argparse
+from collections import OrderedDict
 import json
 import re
 import sys
+
+
+class BoundedLookupCache:
+    def __init__(self, max_items: int = 250000) -> None:
+        self.max_items = max(1000, max_items)
+        self._data: OrderedDict[tuple[str, str], object] = OrderedDict()
+
+    def get(self, key: tuple[str, str]) -> tuple[bool, object]:
+        if key not in self._data:
+            return False, None
+        self._data.move_to_end(key)
+        return True, self._data[key]
+
+    def put(self, key: tuple[str, str], value: object) -> None:
+        if key in self._data:
+            self._data.move_to_end(key)
+            self._data[key] = value
+        else:
+            self._data[key] = value
+            if len(self._data) > self.max_items:
+                self._data.popitem(last=False)
 
 
 def load_field_map(map_path: str) -> dict[tuple[str, str], str]:
@@ -18,26 +40,6 @@ def load_field_map(map_path: str) -> dict[tuple[str, str], str]:
     except FileNotFoundError:
         pass
     return field_map
-
-
-def load_lookup_map(res_path: str) -> dict[tuple[str, str], object]:
-    lookup_map: dict[tuple[str, str], object] = {}
-    if not res_path:
-        return lookup_map
-    try:
-        with open(res_path, "r", encoding="utf-8", errors="replace") as rf:
-            for line in rf:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                    lookup_map[(row["table"], str(row["id"]))] = row.get("val")
-                except Exception:
-                    continue
-    except FileNotFoundError:
-        pass
-    return lookup_map
 
 
 def format_multiline_as_object(text: str) -> dict[str, str]:
@@ -59,9 +61,11 @@ def format_multiline_as_object(text: str) -> dict[str, str]:
 
 def extract_pairs(raw_path: str, map_path: str, out_path: str) -> int:
     field_map = load_field_map(map_path)
-    needed: set[tuple[str, str]] = set()
+    seen_local: set[tuple[str, str]] = set()
 
-    with open(raw_path, "r", encoding="utf-8", errors="replace") as f:
+    with open(raw_path, "r", encoding="utf-8", errors="replace") as f, open(
+        out_path, "w", encoding="utf-8"
+    ) as out:
         for line in f:
             line = line.strip()
             if not line:
@@ -84,23 +88,104 @@ def extract_pairs(raw_path: str, map_path: str, out_path: str) -> int:
                     continue
 
                 mapped = field_map.get((src_table, k))
-                if mapped:
-                    needed.add((mapped, sid))
-                else:
-                    prefix = k[: -len("_string_id")]
-                    for cand in (f"{src_table}_{prefix}", prefix):
-                        if re.fullmatch(r"[a-z0-9_]+", cand):
-                            needed.add((cand, sid))
-
-    with open(out_path, "w", encoding="utf-8") as out:
-        for tbl, sid in sorted(needed):
-            out.write(f"{tbl}\t{sid}\n")
+                targets = [mapped] if mapped else [
+                    c for c in (f"{src_table}_{k[:-len('_string_id')]}", k[: -len("_string_id")])
+                    if re.fullmatch(r"[a-z0-9_]+", c)
+                ]
+                for tbl in targets:
+                    pair = (tbl, sid)
+                    if pair not in seen_local:
+                        seen_local.add(pair)
+                        out.write(f"{tbl}\t{sid}\n")
+                        if len(seen_local) > 500000:
+                            seen_local.clear()
     return 0
 
 
-def merge_ndjson(raw_path: str, map_path: str, res_path: str, out_path: str) -> int:
+def index_resolved_file(res_path: str) -> dict[str, dict[str, int]]:
+    """Build byte-offset ranges per lookup table so merge can stream with bounded RAM."""
+    offsets: dict[str, tuple[int, int]] = {}
+    if not res_path:
+        return {}
+    try:
+        with open(res_path, "rb") as rf:
+            pos = 0
+            while True:
+                line = rf.readline()
+                if not line:
+                    break
+                start = pos
+                pos = rf.tell()
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    row = json.loads(stripped.decode("utf-8", errors="replace"))
+                    tbl = row.get("table")
+                    if tbl:
+                        if tbl not in offsets:
+                            offsets[tbl] = [start, pos]
+                        else:
+                            offsets[tbl][1] = pos
+                except Exception:
+                    continue
+    except FileNotFoundError:
+        return {}
+    return {k: {"start": v[0], "end": v[1]} for k, v in offsets.items()}
+
+
+def load_table_slice_into_cache(
+    res_path: str,
+    tbl: str,
+    span: dict[str, int] | None,
+    cache: BoundedLookupCache,
+) -> None:
+    if not span:
+        return
+    with open(res_path, "rb") as rf:
+        rf.seek(span["start"])
+        while rf.tell() <= span["end"]:
+            line = rf.readline()
+            if not line:
+                break
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                row = json.loads(stripped.decode("utf-8", errors="replace"))
+                if row.get("table") == tbl:
+                    cache.put((tbl, str(row["id"])), row.get("val"))
+            except Exception:
+                continue
+            if rf.tell() >= span["end"]:
+                break
+
+
+def merge_ndjson(raw_path: str, map_path: str, res_path: str, out_path: str, cache_max: int) -> int:
     field_map = load_field_map(map_path)
-    lookup_map = load_lookup_map(res_path)
+    cache = BoundedLookupCache(max_items=cache_max)
+
+    # For smaller/sorted resolved files, load all rows into LRU; if very large, stream per-table slices.
+    direct_map: dict[tuple[str, str], object] = {}
+    use_direct = True
+    try:
+        with open(res_path, "r", encoding="utf-8", errors="replace") as rf:
+            for idx, line in enumerate(rf):
+                if idx >= cache_max:
+                    use_direct = False
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                    direct_map[(row["table"], str(row["id"]))] = row.get("val")
+                except Exception:
+                    continue
+    except FileNotFoundError:
+        pass
+
+    spans = {} if use_direct else index_resolved_file(res_path)
 
     with open(raw_path, "r", encoding="utf-8", errors="replace") as src, open(
         out_path, "w", encoding="utf-8"
@@ -127,17 +212,34 @@ def merge_ndjson(raw_path: str, map_path: str, res_path: str, out_path: str) -> 
                         continue
 
                     prefix = k[: -len("_string_id")]
-                    val = None
                     mapped = field_map.get((src_table, k))
-                    if mapped and (mapped, sid) in lookup_map:
-                        val = lookup_map[(mapped, sid)]
-                    else:
-                        for cand in (f"{src_table}_{prefix}", prefix):
-                            if (cand, sid) in lookup_map:
-                                val = lookup_map[(cand, sid)]
-                                break
+                    candidates = [mapped] if mapped else [f"{src_table}_{prefix}", prefix]
 
-                    if val is None:
+                    val = None
+                    matched_tbl = None
+                    for cand in candidates:
+                        if not cand:
+                            continue
+                        if use_direct:
+                            if (cand, sid) in direct_map:
+                                val = direct_map[(cand, sid)]
+                                matched_tbl = cand
+                                break
+                        else:
+                            hit, cached_val = cache.get((cand, sid))
+                            if hit:
+                                val = cached_val
+                                matched_tbl = cand
+                                break
+                            if cand in spans:
+                                load_table_slice_into_cache(res_path, cand, spans[cand], cache)
+                                hit, cached_val = cache.get((cand, sid))
+                                if hit:
+                                    val = cached_val
+                                    matched_tbl = cand
+                                    break
+
+                    if matched_tbl is None or val is None:
                         continue
 
                     if isinstance(val, (dict, list)):
@@ -156,25 +258,26 @@ def merge_ndjson(raw_path: str, map_path: str, res_path: str, out_path: str) -> 
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Enrich Volcano NDJSON artifacts from string_lookups.")
+    parser = argparse.ArgumentParser(description="Streaming enricher for Volcano NDJSON artifacts.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_ext = sub.add_parser("extract-pairs", help="Extract distinct (lookup_table, id) pairs.")
+    p_ext = sub.add_parser("extract-pairs", help="Extract (lookup_table, id) pairs.")
     p_ext.add_argument("--raw", required=True)
     p_ext.add_argument("--map", default="")
     p_ext.add_argument("--out", required=True)
 
-    p_mrg = sub.add_parser("merge", help="Merge resolved lookup values into NDJSON.")
+    p_mrg = sub.add_parser("merge", help="Stream-merge resolved lookup values into NDJSON.")
     p_mrg.add_argument("--raw", required=True)
     p_mrg.add_argument("--map", default="")
     p_mrg.add_argument("--resolved", required=True)
     p_mrg.add_argument("--out", required=True)
+    p_mrg.add_argument("--cache-max", type=int, default=250000)
 
     args = parser.parse_args()
     if args.cmd == "extract-pairs":
         return extract_pairs(args.raw, args.map, args.out)
     if args.cmd == "merge":
-        return merge_ndjson(args.raw, args.map, args.resolved, args.out)
+        return merge_ndjson(args.raw, args.map, args.resolved, args.out, args.cache_max)
     return 1
 
 
