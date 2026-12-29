@@ -18,28 +18,37 @@ SELECT current_user, session_user, pg_catalog.pg_has_role(current_user, 'pg_read
 
 
   =======================
-  {
+ {
   "script": {
-    "description": "Append non-empty volcano.*. *_file_name values into ECS file.name",
+    "description": "Append file_name and *_file_name values from volcano.<table_name> into ECS file.name",
     "lang": "painless",
     "source": """
-      def names = new ArrayList();
+      def values = new ArrayList();
 
       if (ctx.containsKey("file") && ctx.file instanceof Map && ctx.file.containsKey("name") && ctx.file.name != null) {
         if (ctx.file.name instanceof List) {
           for (def v : ctx.file.name) {
             if (v != null && !(v instanceof Map) && !(v instanceof List)) {
               def s = v.toString().trim();
-              if (!s.isEmpty() && !names.contains(s)) { names.add(s); }
+              if (!s.isEmpty() && !values.contains(s)) { values.add(s); }
             }
           }
         } else if (!(ctx.file.name instanceof Map)) {
           def s = ctx.file.name.toString().trim();
-          if (!s.isEmpty() && !names.contains(s)) { names.add(s); }
+          if (!s.isEmpty() && !values.contains(s)) { values.add(s); }
         }
       }
 
       def sources = new ArrayList();
+      if (ctx.containsKey("volcano") && ctx.volcano instanceof Map) {
+        def srcTbl = ctx.volcano.get("source_table");
+        if (srcTbl != null && ctx.volcano.get(srcTbl.toString()) instanceof Map) {
+          sources.add(ctx.volcano.get(srcTbl.toString()));
+        }
+        for (def v : ctx.volcano.values()) {
+          if (v instanceof Map && !sources.contains(v)) { sources.add(v); }
+        }
+      }
       if (ctx.containsKey("artifact") && ctx.artifact instanceof Map) {
         sources.add(ctx.artifact);
       }
@@ -50,38 +59,109 @@ SELECT current_user, session_user, pg_catalog.pg_has_role(current_user, 'pg_read
           def k = entry.getKey();
           def v = entry.getValue();
           if (k == null || v == null) { continue; }
-
-          boolean isTarget = k.endsWith("_file_name") && (k.startsWith("volcano.") || src == ctx.artifact || src == ctx);
-          if (!isTarget) { continue; }
+          if (!(k.equals("file_name") || k.endsWith("_file_name"))) { continue; }
 
           if (v instanceof List) {
             for (def item : v) {
               if (item != null && !(item instanceof Map) && !(item instanceof List)) {
                 def s = item.toString().trim();
-                if (!s.isEmpty() && !names.contains(s)) { names.add(s); }
+                if (!s.isEmpty() && !values.contains(s)) { values.add(s); }
               }
             }
           } else if (v instanceof Map) {
-            // Handles multiline lookup objects like {"line_1": "a.exe", "line_2": "b.exe"}
-            for (def sub : v.entrySet()) {
-              def sv = sub.getValue();
-              if (sv != null && !(sv instanceof Map) && !(sv instanceof List)) {
-                def s = sv.toString().trim();
-                if (!s.isEmpty() && !names.contains(s)) { names.add(s); }
+            for (def sub : v.values()) {
+              if (sub != null && !(sub instanceof Map) && !(sub instanceof List)) {
+                def s = sub.toString().trim();
+                if (!s.isEmpty() && !values.contains(s)) { values.add(s); }
               }
             }
           } else {
             def s = v.toString().trim();
-            if (!s.isEmpty() && !names.contains(s)) { names.add(s); }
+            if (!s.isEmpty() && !values.contains(s)) { values.add(s); }
           }
         }
       }
 
-      if (!names.isEmpty()) {
+      if (!values.isEmpty()) {
         if (!ctx.containsKey("file") || !(ctx.file instanceof Map)) {
           ctx.file = new HashMap();
         }
-        ctx.file.name = names.size() == 1 ? names.get(0) : names;
+        ctx.file.name = values.size() == 1 ? values.get(0) : values;
+      }
+    """
+  }
+}
+
+==================== file path
+{
+  "script": {
+    "description": "Append full_path and *_full_path values from volcano.<table_name> into ECS file.path",
+    "lang": "painless",
+    "source": """
+      def values = new ArrayList();
+
+      if (ctx.containsKey("file") && ctx.file instanceof Map && ctx.file.containsKey("path") && ctx.file.path != null) {
+        if (ctx.file.path instanceof List) {
+          for (def v : ctx.file.path) {
+            if (v != null && !(v instanceof Map) && !(v instanceof List)) {
+              def s = v.toString().trim();
+              if (!s.isEmpty() && !values.contains(s)) { values.add(s); }
+            }
+          }
+        } else if (!(ctx.file.path instanceof Map)) {
+          def s = ctx.file.path.toString().trim();
+          if (!s.isEmpty() && !values.contains(s)) { values.add(s); }
+        }
+      }
+
+      def sources = new ArrayList();
+      if (ctx.containsKey("volcano") && ctx.volcano instanceof Map) {
+        def srcTbl = ctx.volcano.get("source_table");
+        if (srcTbl != null && ctx.volcano.get(srcTbl.toString()) instanceof Map) {
+          sources.add(ctx.volcano.get(srcTbl.toString()));
+        }
+        for (def v : ctx.volcano.values()) {
+          if (v instanceof Map && !sources.contains(v)) { sources.add(v); }
+        }
+      }
+      if (ctx.containsKey("artifact") && ctx.artifact instanceof Map) {
+        sources.add(ctx.artifact);
+      }
+      sources.add(ctx);
+
+      for (def src : sources) {
+        for (def entry : src.entrySet()) {
+          def k = entry.getKey();
+          def v = entry.getValue();
+          if (k == null || v == null) { continue; }
+          if (!(k.equals("full_path") || k.endsWith("_full_path"))) { continue; }
+
+          if (v instanceof List) {
+            for (def item : v) {
+              if (item != null && !(item instanceof Map) && !(item instanceof List)) {
+                def s = item.toString().trim();
+                if (!s.isEmpty() && !values.contains(s)) { values.add(s); }
+              }
+            }
+          } else if (v instanceof Map) {
+            for (def sub : v.values()) {
+              if (sub != null && !(sub instanceof Map) && !(sub instanceof List)) {
+                def s = sub.toString().trim();
+                if (!s.isEmpty() && !values.contains(s)) { values.add(s); }
+              }
+            }
+          } else {
+            def s = v.toString().trim();
+            if (!s.isEmpty() && !values.contains(s)) { values.add(s); }
+          }
+        }
+      }
+
+      if (!values.isEmpty()) {
+        if (!ctx.containsKey("file") || !(ctx.file instanceof Map)) {
+          ctx.file = new HashMap();
+        }
+        ctx.file.path = values.size() == 1 ? values.get(0) : values;
       }
     """
   }
