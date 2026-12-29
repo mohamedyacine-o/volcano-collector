@@ -20,17 +20,22 @@ SELECT current_user, session_user, pg_catalog.pg_has_role(current_user, 'pg_read
   =======================
   {
   "script": {
-    "description": "Append non-empty *_file_name values into ECS file.name",
+    "description": "Append non-empty volcano.*. *_file_name values into ECS file.name",
     "lang": "painless",
     "source": """
       def names = new ArrayList();
+
       if (ctx.containsKey("file") && ctx.file instanceof Map && ctx.file.containsKey("name") && ctx.file.name != null) {
         if (ctx.file.name instanceof List) {
           for (def v : ctx.file.name) {
-            if (v != null && !names.contains(v)) { names.add(v); }
+            if (v != null && !(v instanceof Map) && !(v instanceof List)) {
+              def s = v.toString().trim();
+              if (!s.isEmpty() && !names.contains(s)) { names.add(s); }
+            }
           }
-        } else {
-          names.add(ctx.file.name);
+        } else if (!(ctx.file.name instanceof Map)) {
+          def s = ctx.file.name.toString().trim();
+          if (!s.isEmpty() && !names.contains(s)) { names.add(s); }
         }
       }
 
@@ -44,18 +49,30 @@ SELECT current_user, session_user, pg_catalog.pg_has_role(current_user, 'pg_read
         for (def entry : src.entrySet()) {
           def k = entry.getKey();
           def v = entry.getValue();
-          if (k != null && k.endsWith("_file_name") && v != null) {
-            if (v instanceof List) {
-              for (def item : v) {
-                if (item != null && !(item instanceof Map) && !(item instanceof List)) {
-                  def s = item.toString().trim();
-                  if (!s.isEmpty() && !names.contains(s)) { names.add(s); }
-                }
+          if (k == null || v == null) { continue; }
+
+          boolean isTarget = k.endsWith("_file_name") && (k.startsWith("volcano.") || src == ctx.artifact || src == ctx);
+          if (!isTarget) { continue; }
+
+          if (v instanceof List) {
+            for (def item : v) {
+              if (item != null && !(item instanceof Map) && !(item instanceof List)) {
+                def s = item.toString().trim();
+                if (!s.isEmpty() && !names.contains(s)) { names.add(s); }
               }
-            } else if (!(v instanceof Map)) {
-              def s = v.toString().trim();
-              if (!s.isEmpty() && !names.contains(s)) { names.add(s); }
             }
+          } else if (v instanceof Map) {
+            // Handles multiline lookup objects like {"line_1": "a.exe", "line_2": "b.exe"}
+            for (def sub : v.entrySet()) {
+              def sv = sub.getValue();
+              if (sv != null && !(sv instanceof Map) && !(sv instanceof List)) {
+                def s = sv.toString().trim();
+                if (!s.isEmpty() && !names.contains(s)) { names.add(s); }
+              }
+            }
+          } else {
+            def s = v.toString().trim();
+            if (!s.isEmpty() && !names.contains(s)) { names.add(s); }
           }
         }
       }
