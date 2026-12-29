@@ -15,3 +15,57 @@ SELECT current_user, session_user, pg_catalog.pg_has_role(current_user, 'pg_read
   FROM pg_proc p
   JOIN pg_namespace n ON n.oid = p.pronamespace
   WHERE n.nspname = 'artifacts' AND p.proname = 'get_all_analyses_artifacts';
+
+
+  =======================
+  {
+  "script": {
+    "description": "Append non-empty *_file_name values into ECS file.name",
+    "lang": "painless",
+    "source": """
+      def names = new ArrayList();
+      if (ctx.containsKey("file") && ctx.file instanceof Map && ctx.file.containsKey("name") && ctx.file.name != null) {
+        if (ctx.file.name instanceof List) {
+          for (def v : ctx.file.name) {
+            if (v != null && !names.contains(v)) { names.add(v); }
+          }
+        } else {
+          names.add(ctx.file.name);
+        }
+      }
+
+      def sources = new ArrayList();
+      if (ctx.containsKey("artifact") && ctx.artifact instanceof Map) {
+        sources.add(ctx.artifact);
+      }
+      sources.add(ctx);
+
+      for (def src : sources) {
+        for (def entry : src.entrySet()) {
+          def k = entry.getKey();
+          def v = entry.getValue();
+          if (k != null && k.endsWith("_file_name") && v != null) {
+            if (v instanceof List) {
+              for (def item : v) {
+                if (item != null && !(item instanceof Map) && !(item instanceof List)) {
+                  def s = item.toString().trim();
+                  if (!s.isEmpty() && !names.contains(s)) { names.add(s); }
+                }
+              }
+            } else if (!(v instanceof Map)) {
+              def s = v.toString().trim();
+              if (!s.isEmpty() && !names.contains(s)) { names.add(s); }
+            }
+          }
+        }
+      }
+
+      if (!names.isEmpty()) {
+        if (!ctx.containsKey("file") || !(ctx.file instanceof Map)) {
+          ctx.file = new HashMap();
+        }
+        ctx.file.name = names.size() == 1 ? names.get(0) : names;
+      }
+    """
+  }
+}
