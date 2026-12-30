@@ -166,3 +166,65 @@ SELECT current_user, session_user, pg_catalog.pg_has_role(current_user, 'pg_read
     """
   }
 }
+
+===========
+"script": {
+        "lang": "painless",
+        "source": """
+          def row = ctx?.volcano?.windows_event_log_data;
+          if (row == null) return;
+          if (!row.containsKey("value")) return;
+
+          def v = row.get("value");
+          if (v == null) return;
+
+          // Case 1: Already a plain string (e.g., "Microsoft", "PCI\\VEN_...")
+          if (v instanceof String) {
+            row.put("value", v.replace("\r\n", " | ").replace("\n", " | ").replace("\r", " | "));
+            return;
+          }
+
+          // Case 2: Map / Object (including {"text": "..."} or {"line_1": ..., "line_2": ...})
+          if (v instanceof Map) {
+            if (v.size() == 1 && v.containsKey("text") && v.get("text") instanceof String) {
+              String t = (String) v.get("text");
+              row.put("value", t.replace("\r\n", " | ").replace("\n", " | ").replace("\r", " | "));
+              return;
+            }
+
+            // Keep structured object for search/audit without losing keys
+            row.put("value_map", v);
+
+            // Build deterministic single-line summary for keyword filtering
+            List parts = new ArrayList();
+            for (def entry : v.entrySet()) {
+              String k = String.valueOf(entry.getKey());
+              def val = entry.getValue();
+              String sval = (val == null) ? "" : String.valueOf(val)
+                .replace("\r\n", " ")
+                .replace("\n", " ")
+                .replace("\r", " ");
+              parts.add(k + "=" + sval);
+            }
+            row.put("value", String.join(" | ", parts));
+            return;
+          }
+
+          // Case 3: List / Array
+          if (v instanceof List) {
+            row.put("value_map", ["items": v]);
+            List parts = new ArrayList();
+            for (def item : v) {
+              String s = (item == null) ? "" : String.valueOf(item)
+                .replace("\r\n", " ")
+                .replace("\n", " ")
+                .replace("\r", " ");
+              parts.add(s);
+            }
+            row.put("value", String.join(" | ", parts));
+          }
+        """
+      }
+    }
+  ]
+}
