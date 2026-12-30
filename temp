@@ -228,7 +228,7 @@ SELECT current_user, session_user, pg_catalog.pg_has_role(current_user, 'pg_read
     }
   ]
 }
-=============
+============= windows_event_log_data.value to object and keep signle value into text field | value type object
 {
       "script": {
         "lang": "painless",
@@ -253,7 +253,7 @@ SELECT current_user, session_user, pg_catalog.pg_has_role(current_user, 'pg_read
         """
       }
     }
-================ PUT object/keyword as searchable text 
+================ PUT object/keyword as searchable text | value type text
 "script": {
         "lang": "painless",
         "source": """
