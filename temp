@@ -253,3 +253,16 @@ SELECT current_user, session_user, pg_catalog.pg_has_role(current_user, 'pg_read
         """
       }
     }
+================ PUT object/keyword as searchable text 
+"script": {
+        "lang": "painless",
+        "source": """
+          def row = ctx?.volcano?.windows_event_log_data;
+          if (row == null || !row.containsKey("value")) return;
+          def v = row.get("value");
+          if (v instanceof Map || v instanceof List) {
+            row.put("value_map", v);
+            row.put("value", v.toString());
+          }
+        """
+      }
